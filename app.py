@@ -13,6 +13,7 @@ from dataclasses import dataclass, asdict
 from typing import List, Dict, Optional, Tuple, Any
 
 import streamlit as st
+import concorso
 from PIL import Image
 
 import fitz  # PyMuPDF
@@ -2189,11 +2190,12 @@ if cloud_ready and st.session_state.get("auth_root"):
     cloud_settings = dict(cloud_settings)
     cloud_settings["root"] = st.session_state.auth_root
 
-st.title("☁️ Quiz Cloud Interattivi")
-st.caption(
-    "Materie, quiz originali e sessioni salvate in un unico spazio. "
-    "Le sessioni vengono aggiornate con un solo pulsante."
-)
+if not concorso.in_corso():
+    st.title("☁️ Quiz Cloud Interattivi")
+    st.caption(
+        "Materie, quiz originali e sessioni salvate in un unico spazio. "
+        "Le sessioni vengono aggiornate con un solo pulsante."
+    )
 
 # ── Auto-save ogni 2 minuti ──────────────────────────────────────────────────
 _AUTOSAVE_INTERVAL = 120  # secondi
@@ -2243,7 +2245,18 @@ with st.sidebar:
     st.header("Stato cloud")
     if cloud_ready:
         try:
-            ensure_bucket(client, cloud_settings["bucket"])
+            # Il controllo si ripete ogni 5 minuti se il cloud funziona, ogni
+            # minuto se non risponde: farlo a ogni clic rallentava l'app.
+            _chk = st.session_state.get("cloud_check")
+            if not _chk or time.time() - _chk[0] > (60 if _chk[1] else 300):
+                try:
+                    ensure_bucket(client, cloud_settings["bucket"])
+                    _chk = (time.time(), "")
+                except Exception as _exc:
+                    _chk = (time.time(), str(_exc) or "errore sconosciuto")
+                st.session_state.cloud_check = _chk
+            if _chk[1]:
+                raise RuntimeError(_chk[1])
             st.success("Cloud collegato")
             st.caption(f"Bucket: {cloud_settings['bucket']}")
             st.caption(f"Spazio: {cloud_settings['root']}")
@@ -2429,6 +2442,7 @@ with st.sidebar:
 
 
 TAB_OPTIONS = {
+    "concorso": "🎯 Concorso",
     "cloud": "☁️ Le mie materie",
     "quiz": "📝 Quiz interattivo",
     "locale": "📤 Importazione locale",
@@ -2446,7 +2460,7 @@ if st.session_state.get("requested_tab") in _tab_keys:
 st.session_state.pop("requested_tab", None)
 
 if st.session_state.get("active_tab") not in _tab_keys:
-    st.session_state.active_tab = "cloud"
+    st.session_state.active_tab = "concorso"
 
 selected_tab = st.radio(
     "Sezione",
@@ -2456,6 +2470,13 @@ selected_tab = st.radio(
     horizontal=True,
     label_visibility="collapsed",
 )
+
+# ------------------------------------------------------------------
+# CONCORSO
+# ------------------------------------------------------------------
+if selected_tab == "concorso":
+    concorso.mostra(client, cloud_settings, cloud_ready)
+    st.stop()
 
 # ------------------------------------------------------------------
 # CLOUD BROWSER
