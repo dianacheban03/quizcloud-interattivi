@@ -27,6 +27,8 @@ ESAME = dt.date(2027, 2, 12)
 ULTIMO_RIPASSO = dt.date(2027, 2, 11)
 # Un errore torna 1, 3, 7 e 16 giorni dopo: questi sono i giorni tra un ripasso e l'altro.
 ATTESE = [1, 2, 4, 9]
+# Il riepilogo ripropone TUTTI i quiz svolti 1, 3, 7 e 16 giorni prima.
+RIEPILOGO = [1, 3, 7, 16]
 LETTERE = "ABCD"
 GIORNI = ["lunedì", "martedì", "mercoledì", "giovedì", "venerdì", "sabato", "domenica"]
 
@@ -51,13 +53,14 @@ def oggi():
 # ALGORITMO
 # Scheda di un quiz: {"n": risposte date, "e": giorni in cui e' stato sbagliato,
 #                     "f": 1 se giusto al primo colpo, "s": ripassi superati di fila,
-#                     "d": data del prossimo ripasso o "", "u": ultima data, "t": orario}
+#                     "d": data del prossimo ripasso o "", "u": ultima data, "t": orario,
+#                     "p": giorno in cui e' stato svolto la prima volta}
 # ------------------------------------------------------------
 def aggiorna_scheda(scheda, giusta, giorno, orario=0):
     """Restituisce la nuova scheda dopo una risposta. giorno = datetime.date."""
     g = giorno.isoformat()
     if scheda is None:
-        scheda = {"n": 0, "e": 0, "f": int(giusta), "s": 0, "d": "", "u": ""}
+        scheda = {"n": 0, "e": 0, "f": int(giusta), "s": 0, "d": "", "u": "", "p": g}
     s = dict(scheda)
     s["n"] += 1
     s["u"] = g
@@ -167,6 +170,19 @@ def leggi_stato(archivio):
     return stato
 
 
+def completa_schede(dati, stato, archivio):
+    """Le schede create prima del riepilogo non hanno il giorno di svolgimento: lo aggiunge una volta sola."""
+    senza = [k for k, s in stato["p"].items() if "p" not in s]
+    if not senza:
+        return
+    piano = {k: g for g, codici in dati["piano"].items() for k in codici}
+    for k in senza:
+        s = stato["p"][k]
+        # Con una sola risposta il giorno e' certo; con piu' risposte vale quello previsto dal piano.
+        s["p"] = s["u"] if s["n"] == 1 else min(s["u"], piano.get(k, s["u"]))
+    archivio.scrivi(FILE_PROGRESSI, stato)
+
+
 def carica_tutto(archivio):
     """Quiz e progressi. Se il cloud e' appena tornato, porta su anche i dati del PC."""
     pc = ArchivioPC()
@@ -186,6 +202,7 @@ def carica_tutto(archivio):
             f = CARTELLA / nome
             if f.exists():
                 f.replace(CARTELLA / (nome + ".caricato"))
+    completa_schede(dati, stato, archivio)
     return dati, stato
 
 
@@ -234,6 +251,7 @@ def ricarica():
         if c["errore_salvataggio"]:
             return
     c["stato"] = leggi_stato(c["archivio"])
+    completa_schede(c["dati"], c["stato"], c["archivio"])
     c["diario"] = [r for r in (c["archivio"].leggi(FILE_DIARIO) or [])]
 
 
@@ -244,6 +262,23 @@ def da_ripassare(stato, giorno):
     g = giorno.isoformat()
     return sorted((k for k, s in stato["p"].items() if s["d"] and s["d"] <= g),
                   key=lambda k: (stato["p"][k]["s"], stato["p"][k]["d"]))
+
+
+def svolti_per_giorno(c):
+    """{giorno: [quiz svolti quel giorno]}, dal piu' recente, escluso oggi."""
+    g = oggi().isoformat()
+    giorni = {}
+    for k in c["stato"]["p"]:
+        p = c["stato"]["p"][k]["p"]
+        if p < g:
+            giorni.setdefault(p, []).append(k)
+    return dict(sorted(giorni.items(), reverse=True))
+
+
+def da_riepilogare(c, codici):
+    """Quelli a cui oggi non si e' ancora risposto: cosi' si puo' interrompere e riprendere."""
+    g = oggi().isoformat()
+    return [k for k in codici if c["stato"]["p"][k]["u"] != g]
 
 
 def nuovi(dati, stato, giorno):
@@ -284,6 +319,10 @@ def ordine_opzioni(quiz, mescola):
 # ------------------------------------------------------------
 # SESSIONE DI STUDIO
 # ------------------------------------------------------------
+def avvia_mescolati(codici, titolo):
+    avvia(random.sample(codici, len(codici)), titolo)
+
+
 def avvia(codici, titolo):
     c = st.session_state.cc
     c["studio"] = {
@@ -381,7 +420,7 @@ def pagina_studio(c, dati):
     codice = s["coda"][s["i"]]
     quiz = c["quiz"][codice]
     if s["ordine"] is None:
-        s["ordine"] = ordine_opzioni(quiz, st.session_state.get("cc_mescola", True))
+        s["ordine"] = ordine_opzioni(quiz, c.get("mescola", True))
     st.progress(s["i"] / len(s["coda"]))
     ripetuta = " · di nuovo" if codice in s["coda"][: s["i"]] else ""
     mostra_domanda(quiz, dati, f"{s['titolo']} · {s['i'] + 1} di {len(s['coda'])} · "
@@ -525,12 +564,12 @@ def pagina_sim(c, dati):
 # ------------------------------------------------------------
 # PAGINA DELLA GIORNATA
 # ------------------------------------------------------------
-def riga(titolo, codici, spiegazione, chiave, principale=False):
+def riga(titolo, codici, spiegazione, chiave, principale=False, mescolati=False):
     with st.container(border=True):
         a, b = st.columns([3, 1], vertical_alignment="center")
         a.markdown(f"**{titolo}: {len(codici)}**  \n{spiegazione}")
         b.button("Inizia", key=chiave, disabled=not codici, type="primary" if principale else "secondary",
-                 on_click=avvia, args=(codici, titolo), width="stretch")
+                 on_click=avvia_mescolati if mescolati else avvia, args=(codici, titolo), width="stretch")
 
 
 def pagina_giornata(c, dati):
@@ -547,18 +586,58 @@ def pagina_giornata(c, dati):
                "L'esame è domani." if mancano == 1 else "Oggi c'è l'esame." if mancano == 0 else "")
     m = st.columns(4)
     m[0].metric("Risposte oggi", fatte)
-    m[1].metric("Quiz visti", f"{visti} / {len(c['quiz'])}")
+    m[1].metric(f"Quiz visti su {len(c['quiz'])}", visti)
     m[2].metric("Errori aperti", len(aperti))
     m[3].metric("Arretrati", len(arretrati))
 
     riga("Ripasso", ripasso, "Errori arrivati a scadenza. Parti da qui.", "cc_b1", bool(ripasso))
     riga("Quiz nuovi", di_oggi, "Quelli previsti oggi dal piano.", "cc_b2", not ripasso and bool(di_oggi))
+    giorni = svolti_per_giorno(c)
+    riepilogo = [k for n in RIEPILOGO
+                 for k in da_riepilogare(c, giorni.get((g - dt.timedelta(n)).isoformat(), []))]
+    if riepilogo:
+        riga("Riepilogo", riepilogo, "Tutti i quiz svolti 1, 3, 7 e 16 giorni fa, giusti e sbagliati. "
+             "Per farne un giorno alla volta apri la pagina Riepilogo.", "cc_b5", mescolati=True)
     if arretrati:
         riga("Arretrati", arretrati, "Quiz dei giorni scorsi non ancora fatti.", "cc_b3")
     if prossimi and not di_oggi and not arretrati and not ripasso:
         riga("Porta avanti", prossimi[:50], "Se hai ancora tempo: i prossimi 50 quiz del piano.", "cc_b4")
-    st.toggle("Mescola l'ordine delle risposte", value=True, key="cc_mescola",
-              help="Così impari la risposta e non la lettera.")
+    c["mescola"] = st.toggle("Mescola l'ordine delle risposte", value=c.get("mescola", True),
+                             help="Così impari la risposta e non la lettera.")
+
+
+def nome_giorno(data):
+    d = dt.date.fromisoformat(data)
+    return f"{GIORNI[d.weekday()].capitalize()} {d.day}/{d.month}"
+
+
+def pagina_riepilogo(c, dati):
+    giorni = svolti_per_giorno(c)
+    st.caption("Rifai tutti i quiz svolti in un giorno, giusti e sbagliati. Se interrompi, oggi riprendi da dove "
+               "eri rimasto. Se ne sbagli uno, torna tra gli errori da ripassare.")
+    if not giorni:
+        st.info("Il riepilogo parte dal giorno dopo i primi quiz svolti.")
+        return
+    previsti = []
+    for n in RIEPILOGO:
+        data = (oggi() - dt.timedelta(n)).isoformat()
+        if data not in giorni:
+            continue
+        previsti.append(data)
+        tutti = giorni[data]
+        restano = da_riepilogare(c, tutti)
+        quando = "ieri" if n == 1 else f"{n} giorni fa"
+        riga(f"{nome_giorno(data)}, {quando}", restano,
+             f"{len(tutti) - len(restano)} su {len(tutti)} già rivisti oggi." if restano else "Completato per oggi.",
+             f"cc_r{n}", mescolati=True)
+    altri = [d for d in giorni if d not in previsti]
+    if altri:
+        st.markdown("#### Un altro giorno")
+        data = st.selectbox("Giorno", altri, format_func=lambda d: f"{nome_giorno(d)}: {len(giorni[d])} quiz",
+                            label_visibility="collapsed", key="cc_altro")
+        restano = da_riepilogare(c, giorni[data])
+        st.button("Inizia", key="cc_ra", disabled=not restano, on_click=avvia_mescolati,
+                  args=(restano, f"Riepilogo {nome_giorno(data).lower()}"))
 
 
 def pagina_allenamento(c, dati):
@@ -686,16 +765,21 @@ def mostra(client, impostazioni, cloud_attivo):
     if c["errore_salvataggio"]:
         st.warning("L'ultima risposta non è stata salvata. Non chiudere la pagina e riprova.")
         st.button("Riprova a salvare", on_click=salva_tutto)
+    if c["sim"] or c["studio"]:
+        # Finita la sessione il selettore si ricrea sulla pagina da cui si era partiti.
+        c["giro"] = c.get("giro", 0) + 1
+        c["partenza"] = c.get("pagina", "Oggi")
     if c["sim"]:
         return pagina_sim(c, dati)
     if c["studio"]:
         return pagina_studio(c, dati)
     if c["archivio"].nome == "PC":
         st.info("Cloud non attivo: i progressi si salvano su questo PC. Quando Supabase torna, si caricano da soli.")
-    pagine = {"Oggi": pagina_giornata, "Allenamento": pagina_allenamento,
+    pagine = {"Oggi": pagina_giornata, "Riepilogo": pagina_riepilogo, "Allenamento": pagina_allenamento,
               "Simulazione": pagina_nuova_sim, "Andamento": pagina_andamento}
-    scelta = st.segmented_control("Pagina", list(pagine), default="Oggi", key="cc_pagina",
-                                  label_visibility="collapsed") or "Oggi"
+    scelta = st.segmented_control("Pagina", list(pagine), default=c.get("partenza", "Oggi"),
+                                  key=f"cc_pagina_{c.get('giro', 0)}", label_visibility="collapsed") or "Oggi"
+    c["pagina"] = scelta
     pagine[scelta](c, dati)
     if c["archivio"].nome == "cloud":
         st.button("Aggiorna i progressi da un altro dispositivo", on_click=ricarica, type="tertiary")
